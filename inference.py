@@ -8,6 +8,7 @@
 
 import argparse
 import os
+from contextlib import nullcontext
 
 from device_utils import (
     apply_mjx_overrides_to_playground_cfg,
@@ -19,6 +20,7 @@ import jax
 import mujoco
 import mujoco.viewer
 import numpy as np
+from mujoco import mjx
 import torch
 from mujoco_playground import registry, wrapper_torch
 from rsl_rl.runners import OnPolicyRunner
@@ -52,7 +54,14 @@ def parse_args() -> argparse.Namespace:
                         help="Стандартное отклонение гауссовского шума, "
                              "добавляемого к наблюдениям на каждом шаге "
                              "(имитация шума сенсоров; по умолчанию 0.0 — без шума)")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.episodes < 1:
+        parser.error("--episodes должен быть положительным")
+    if not np.isfinite(args.obs_noise) or args.obs_noise < 0:
+        parser.error("--obs_noise должен быть конечным неотрицательным числом")
+    if any(value is not None and not np.isfinite(value) for value in (args.cube_x, args.cube_y)):
+        parser.error("Координаты куба должны быть конечными числами")
+    return args
 
 
 # Порог по z-координате куба: если в течение эпизода куб поднялся выше,
@@ -122,19 +131,23 @@ def build_runner(checkpoint_path: str, device: str) -> OnPolicyRunner:
     return runner
 
 
-def _override_cube_pos(state, cube_x, cube_y):
-    """Переопределяет начальную позицию куба в состоянии среды.
+def make_reset(env):
+    """Компилирует сброс среды с опциональной заменой позиции куба."""
+    @jax.jit
+    def reset(rng, cube_x=None, cube_y=None):
+        state = env.reset(rng)
+        if cube_x is None and cube_y is None:
+            return state
 
-    Куб — freejoint после 9 DOF руки (7 arm + 2 gripper).
-    qpos индексы: 9 = x, 10 = y.
-    """
-    qpos = state.data.qpos
-    if cube_x is not None:
-        qpos = qpos.at[..., 9].set(cube_x)
-    if cube_y is not None:
-        qpos = qpos.at[..., 10].set(cube_y)
-    data = state.data.replace(qpos=qpos)
-    return state.replace(data=data)
+        qpos = state.data.qpos
+        if cube_x is not None:
+            qpos = qpos.at[9].set(cube_x)
+        if cube_y is not None:
+            qpos = qpos.at[10].set(cube_y)
+        data = mjx.forward(env.mjx_model, state.data.replace(qpos=qpos))
+        return state.replace(data=data, obs=env._get_obs(data, state.info))
+
+    return reset
 
 
 def rollout_single_episode(env, policy, rng, episode_length, is_dict_obs,
@@ -142,9 +155,7 @@ def rollout_single_episode(env, policy, rng, episode_length, is_dict_obs,
                            cube_x=None, cube_y=None, obs_noise=0.0):
     """Прогоняет один эпизод и возвращает
     (trajectory, total_reward, grasped, success, final_pos_err)."""
-    state = jit_reset(rng)
-    if cube_x is not None or cube_y is not None:
-        state = _override_cube_pos(state, cube_x, cube_y)
+    state = jit_reset(rng, cube_x, cube_y)
 
     trajectory = [state]
     total_reward = 0.0
@@ -184,7 +195,7 @@ def run_interactive(env, policy, args, env_cfg, is_dict_obs):
     print("(видно через VNC: http://localhost:6080/vnc.html)")
     print()
 
-    jit_reset = jax.jit(env.reset)
+    jit_reset = make_reset(env)
     jit_step = jax.jit(env.step)
 
     mj_data = mujoco.MjData(mj_model)
@@ -194,9 +205,7 @@ def run_interactive(env, policy, args, env_cfg, is_dict_obs):
     with mujoco.viewer.launch_passive(mj_model, mj_data) as viewer:
         for ep in range(args.episodes):
             rng = jax.random.PRNGKey(args.seed + ep)
-            state = jit_reset(rng)
-            if args.cube_x is not None or args.cube_y is not None:
-                state = _override_cube_pos(state, args.cube_x, args.cube_y)
+            state = jit_reset(rng, args.cube_x, args.cube_y)
             total_reward = 0.0
             max_cube_z = _cube_z(state)
             final_pos_err = _pos_err(state)
@@ -223,6 +232,8 @@ def run_interactive(env, policy, args, env_cfg, is_dict_obs):
 
                 mj_data.qpos[:] = np.array(state.data.qpos).flatten()
                 mj_data.qvel[:] = np.array(state.data.qvel).flatten()
+                mj_data.mocap_pos[:] = np.asarray(state.data.mocap_pos)
+                mj_data.mocap_quat[:] = np.asarray(state.data.mocap_quat)
                 mujoco.mj_forward(mj_model, mj_data)
                 viewer.sync()
 
@@ -254,50 +265,49 @@ def run_interactive(env, policy, args, env_cfg, is_dict_obs):
               f"средняя награда {mean_reward:.2f}")
 
 
-def run_record(env, policy, args, env_cfg, is_dict_obs, record_path: str):
-    """Запись видео в mp4 через imageio."""
-    import imageio.v3 as iio
-
-    jit_reset = jax.jit(env.reset)
-    jit_step = jax.jit(env.step)
-
-    all_frames = []
+def run_evaluation(env, policy, args, env_cfg, is_dict_obs, record_path,
+                   *, jit_reset, jit_step):
+    """Выполняет серию эпизодов, при необходимости записывая MP4."""
+    writer_context = nullcontext()
     render_every = 2
     fps = 1.0 / env.dt / render_every
+    if record_path is not None:
+        import imageio.v2 as iio
 
-    grasps = 0
-    successes = 0
-    total_rewards = []
-    for ep in range(args.episodes):
-        rng = jax.random.PRNGKey(args.seed + ep)
-        trajectory, total_reward, grasped, success, final_pos_err = rollout_single_episode(
-            env, policy, rng, env_cfg.episode_length, is_dict_obs,
-            jit_reset=jit_reset, jit_step=jit_step,
-            cube_x=args.cube_x, cube_y=args.cube_y,
-            obs_noise=args.obs_noise,
-        )
-        grasps += int(grasped)
-        successes += int(success)
-        total_rewards.append(total_reward)
-        grasp_mark = "✔" if grasped else "✘"
-        success_mark = "✔" if success else "✘"
-        print(f"  Эпизод {ep + 1}/{args.episodes}: "
-              f"reward = {total_reward:.2f}, захват: {grasp_mark}, "
-              f"успех: {success_mark} (расстояние до цели = {final_pos_err:.3f} м, threshold = {SUCCESS_THRESHOLD:.2f} м)")
+        os.makedirs(os.path.dirname(record_path) or ".", exist_ok=True)
+        writer_context = iio.get_writer(record_path, mode="I", fps=fps)
 
-        traj_subset = trajectory[::render_every]
-        frames = env.render(traj_subset, height=480, width=640)
-        all_frames.extend(frames)
+    # При сравнении параметров повторяем и сброс среды, и генерацию шума.
+    torch.manual_seed(args.seed)
+    results = []
+    with writer_context as writer:
+        for ep in range(args.episodes):
+            rng = jax.random.PRNGKey(args.seed + ep)
+            trajectory, reward, grasped, success, distance = rollout_single_episode(
+                env, policy, rng, env_cfg.episode_length, is_dict_obs,
+                jit_reset=jit_reset, jit_step=jit_step,
+                cube_x=args.cube_x, cube_y=args.cube_y, obs_noise=args.obs_noise,
+            )
+            results.append((reward, grasped, success, distance))
+            grasp_mark = "✔" if grasped else "✘"
+            success_mark = "✔" if success else "✘"
+            print(f"  Эпизод {ep + 1}/{args.episodes}: "
+                  f"reward = {reward:.2f}, захват: {grasp_mark}, "
+                  f"успех: {success_mark} (расстояние до цели = {distance:.3f} м)")
+            if writer is not None:
+                for frame in env.render(trajectory[::render_every], height=480, width=640):
+                    writer.append_data(frame)
 
-    n = len(total_rewards)
-    mean_reward = sum(total_rewards) / n
+    n = len(results)
+    mean_reward = sum(row[0] for row in results) / n
+    grasps = sum(row[1] for row in results)
+    successes = sum(row[2] for row in results)
     print(f"\nИтого: захватов {grasps}/{n}, "
           f"success rate = {successes}/{n}, "
           f"средняя награда {mean_reward:.2f}")
-    print(f"\nСохранение видео: {record_path} ({len(all_frames)} кадров, {fps:.0f} fps)")
-    os.makedirs(os.path.dirname(record_path) or ".", exist_ok=True)
-    iio.imwrite(record_path, np.stack(all_frames), fps=fps)
-    print("Готово!")
+    if record_path is not None:
+        print(f"Видео сохранено: {record_path}")
+    return results
 
 
 def main():
@@ -319,7 +329,10 @@ def main():
     print()
 
     if args.record is not None:
-        run_record(env, policy, args, env_cfg, is_dict_obs, args.record)
+        run_evaluation(
+            env, policy, args, env_cfg, is_dict_obs, args.record,
+            jit_reset=make_reset(env), jit_step=jax.jit(env.step),
+        )
     else:
         run_interactive(env, policy, args, env_cfg, is_dict_obs)
 
