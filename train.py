@@ -8,6 +8,7 @@
 
 import argparse
 import json
+import math
 import os
 import time
 from datetime import datetime
@@ -46,7 +47,19 @@ def parse_args() -> argparse.Namespace:
                         help="Интервал сохранения чекпоинтов (default: 50)")
     parser.add_argument("--seed", type=int, default=1,
                         help="Random seed (default: 1)")
-    return parser.parse_args()
+    parser.add_argument("--reward-weight", nargs=2, metavar=("NAME", "VALUE"),
+                        help="Изменить вес одной компоненты награды")
+    args = parser.parse_args()
+    if args.reward_weight:
+        name, raw_value = args.reward_weight
+        try:
+            value = float(raw_value)
+        except ValueError:
+            parser.error("--reward-weight ожидает числовое значение")
+        if not math.isfinite(value):
+            parser.error("--reward-weight ожидает конечное значение")
+        args.reward_weight = (name, value)
+    return args
 
 
 def resolve_log_dir(args) -> str:
@@ -83,6 +96,11 @@ def main():
 
     env_cfg = registry.get_default_config(ENV_NAME)
     apply_mjx_overrides_to_playground_cfg(env_cfg)
+    if args.reward_weight:
+        name, value = args.reward_weight
+        if name not in env_cfg.reward_config.scales:
+            raise SystemExit(f"Неизвестная компонента награды: {name}")
+        env_cfg.reward_config.scales[name] = value
     raw_env = registry.load(ENV_NAME, config=env_cfg)
 
     brax_env = wrapper_torch.RSLRLBraxWrapper(
@@ -106,6 +124,12 @@ def main():
     config_path = os.path.join(log_dir, "config.json")
     with open(config_path, "w") as f:
         json.dump(cfg_dict, f, indent=2, default=str)
+    with open(os.path.join(log_dir, "environment.json"), "w") as f:
+        json.dump({
+            "device": device,
+            "num_envs": num_envs,
+            "reward_weights": env_cfg.reward_config.scales.to_dict(),
+        }, f, indent=2)
     print(f"Конфиг сохранён: {config_path}")
 
     runner = OnPolicyRunner(brax_env, cfg_dict, log_dir, device=device)
@@ -125,6 +149,8 @@ def main():
         init_at_random_ep_len=False,
     )
     elapsed = time.time() - t_start
+    with open(os.path.join(log_dir, "duration.json"), "w") as f:
+        json.dump({"training_seconds": elapsed}, f)
 
     print()
     print("=" * 60)

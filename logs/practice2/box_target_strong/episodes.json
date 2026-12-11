@@ -1,0 +1,72 @@
+[
+  {
+    "seed": 42,
+    "reward": 1451.9574335813522,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.016396168945753836
+  },
+  {
+    "seed": 43,
+    "reward": 1576.5887159109116,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.0068013711934014585
+  },
+  {
+    "seed": 44,
+    "reward": 1514.9026718139648,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.005989739912988468
+  },
+  {
+    "seed": 45,
+    "reward": 1323.3125098347664,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.016329530004243205
+  },
+  {
+    "seed": 46,
+    "reward": 1563.1164192557335,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.004086736434264253
+  },
+  {
+    "seed": 47,
+    "reward": 1608.3353157639503,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.007692513747528773
+  },
+  {
+    "seed": 48,
+    "reward": 533.2388334870338,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.0122929680827622
+  },
+  {
+    "seed": 49,
+    "reward": 1426.0055397748947,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.009818075383430169
+  },
+  {
+    "seed": 50,
+    "reward": 579.1893289089203,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.006182276585077062
+  },
+  {
+    "seed": 51,
+    "reward": 1580.0587314367294,
+    "grasped": true,
+    "success": true,
+    "final_distance_m": 0.005558024983401561
+  }
+]

@@ -7,8 +7,10 @@
 """
 
 import argparse
+import json
 import os
 from contextlib import nullcontext
+from pathlib import Path
 
 from device_utils import (
     apply_mjx_overrides_to_playground_cfg,
@@ -44,6 +46,8 @@ def parse_args() -> argparse.Namespace:
                              "По умолчанию сохраняется рядом с чекпоинтом.")
     parser.add_argument("--episodes", type=int, default=5,
                         help="Количество эпизодов (default: 5)")
+    parser.add_argument("--metrics", type=Path,
+                        help="Запустить оценку без окна и записать результаты эпизодов в JSON")
     parser.add_argument("--seed", type=int, default=42,
                         help="Random seed (default: 42)")
     parser.add_argument("--cube_x", type=float, default=None,
@@ -328,11 +332,19 @@ def main():
     print(f"Эпизодов: {args.episodes}")
     print()
 
-    if args.record is not None:
-        run_evaluation(
+    if args.record is not None or args.metrics is not None:
+        results = run_evaluation(
             env, policy, args, env_cfg, is_dict_obs, args.record,
             jit_reset=make_reset(env), jit_step=jax.jit(env.step),
         )
+        if args.metrics is not None:
+            args.metrics.parent.mkdir(parents=True, exist_ok=True)
+            episodes = [
+                {"seed": args.seed + index, "reward": reward, "grasped": grasped,
+                 "success": success, "final_distance_m": distance}
+                for index, (reward, grasped, success, distance) in enumerate(results)
+            ]
+            args.metrics.write_text(json.dumps(episodes, indent=2) + "\n", encoding="utf-8")
     else:
         run_interactive(env, policy, args, env_cfg, is_dict_obs)
 
